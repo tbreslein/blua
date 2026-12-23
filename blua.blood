@@ -1,0 +1,507 @@
+/// Blua — a Blood reference binding for LuaJIT 2.1 (GC64 + CHECKHOOK).
+///
+/// The `Lua` value owns one `lua_State` linearly: forget `close`, close twice, or use after
+/// close is a compile error. The raw `LuaJitSys` service is the only FFI surface; callers
+/// provide it at the root (tests here do) or wrap it with their own narrowed service.
+///
+/// The C shim keeps the dangerous Lua API calls—allocations, stack pushes, chunk loading and
+/// global registration—inside `lua_pcall`. Values are borrowed from the Lua stack; byte
+/// strings use exact lengths (embedded NUL and invalid UTF-8 round-trip). Host handles are
+/// full userdata tokens, not raw lightuserdata (GC64 lightuserdata is capped at 255 high-bit
+/// segments). Deadlines use a count hook; build LuaJIT with `LUAJIT_ENABLE_GC64` and
+/// `LUAJIT_ENABLE_CHECKHOOK` so compiled traces can be interrupted.
+namespace blua
+
+/// Status codes mirrored in `c/blua_luajit.c`.
+priv const OK: i32 = 0i32
+priv const ERR_SYNTAX: i32 = 1i32
+priv const ERR_RUNTIME: i32 = 2i32
+priv const ERR_MEMORY: i32 = 3i32
+priv const ERR_DEADLINE: i32 = 4i32
+priv const ERR_HANDLER: i32 = 5i32
+priv const ERR_INVALID: i32 = 6i32
+
+/// Typed failures surfaced by the Blood API. Message bytes for a failed call are available via
+/// `Lua.last_error_bytes`/`Lua.last_error`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    OpenFailed,
+    Syntax,
+    Runtime,
+    Memory,
+    Deadline,
+    Handler,
+    Invalid,
+}
+
+/// Memory cap policy. `Bytes` is a hard allocator cap; a zero-byte cap is still a cap
+/// (the initial state cannot fit it), not a synonym for `Unlimited`.
+@derive(Copy, Eq, Show)
+pub enum MemoryLimit {
+    Unlimited,
+    Bytes { limit: u64 },
+}
+
+/// A hard cap of `limit` bytes.
+pub fn MemoryLimit.bytes(limit: u64) -> MemoryLimit {
+    MemoryLimit.Bytes { limit }
+}
+
+/// A hard cap of `mib` mebibytes.
+pub fn MemoryLimit.mib(mib: u64) -> MemoryLimit requires mib <= std.u64.MAX / 1_048_576u64 {
+    MemoryLimit.Bytes { limit: mib * 1_048_576u64 }
+}
+
+priv fn MemoryLimit.parts(policy: MemoryLimit) -> (u64, i32) {
+    match policy {
+        .Unlimited => (0u64, 0i32),
+        .Bytes { limit } => (limit, 1i32),
+    }
+}
+
+/// The Lua type at a stack index, without coercions.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    None,
+    Nil,
+    Bool,
+    Number,
+    Bytes,
+    Table,
+    Function,
+    UserData,
+    Thread,
+    LightUserData,
+    Other,
+}
+
+priv fn kind_from_code(code: i32) -> ValueKind {
+    match code {
+        0 => .None,
+        1 => .Nil,
+        2 => .Bool,
+        3 => .Number,
+        4 => .Bytes,
+        5 => .Table,
+        6 => .Function,
+        7 => .UserData,
+        8 => .Thread,
+        9 => .LightUserData,
+        _ => .Other,
+    }
+}
+
+/// Snapshot of a Lua value. `Bytes` owns an exact byte copy; handles are full-userdata tokens.
+pub enum Value {
+    None,
+    Nil,
+    Bool { value: bool },
+    Number { value: f64 },
+    Bytes { bytes: std.bytes.Bytes },
+    Handle { value: u64 },
+    Table,
+    Function,
+    UserData,
+    Thread,
+    LightUserData,
+    Other,
+}
+
+/// Allocator and hook counters observed from the shim.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub used: u64,
+    pub peak: u64,
+    pub oom_count: u64,
+    pub hook_calls: u64,
+    pub interrupted: bool,
+    pub hook_mask: i32,
+    pub hook_count: i32,
+}
+
+/// Raw LuaJIT FFI boundary. Operations are private to `blua`; provide this service at a root
+/// (and opt into FFI in an external package) to construct a `Lua`.
+pub shareable extern service LuaJitSys {
+    priv fn open(cap: u64, has_cap: i32) -> Option<std.ffi.MutPtr<u8>> = "blua_open";
+    priv fn close(ctx: std.ffi.MutPtr<u8>) = "blua_close";
+    priv fn openlibs(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_openlibs";
+    priv fn load(ctx: std.ffi.MutPtr<u8>, src: [u8]) -> i32 = "blua_load";
+    priv fn pcall(ctx: std.ffi.MutPtr<u8>, nargs: i32, nresults: i32) -> i32 = "blua_pcall";
+
+    priv fn push_nil(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_push_nil";
+    priv fn push_bool(ctx: std.ffi.MutPtr<u8>, value: i32) -> i32 = "blua_push_bool";
+    priv fn push_number(ctx: std.ffi.MutPtr<u8>, value: f64) -> i32 = "blua_push_number";
+    priv fn push_bytes(ctx: std.ffi.MutPtr<u8>, src: [u8]) -> i32 = "blua_push_bytes";
+    priv fn push_handle(ctx: std.ffi.MutPtr<u8>, value: u64) -> i32 = "blua_push_handle";
+
+    priv fn kind_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> i32 = "blua_kind_at";
+    priv fn truthy_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> i32 = "blua_truthy_at";
+    priv fn number_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> f64 = "blua_number_at";
+    priv fn bytes_len_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> u64 = "blua_bytes_len_at";
+    priv fn bytes_copy_at(ctx: std.ffi.MutPtr<u8>, idx: i32, mut out: [u8]) -> u64 = "blua_bytes_copy_at";
+    priv fn is_handle_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> i32 = "blua_is_handle_at";
+    priv fn handle_at(ctx: std.ffi.MutPtr<u8>, idx: i32) -> u64 = "blua_handle_at";
+    priv fn gettop(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_gettop";
+    priv fn settop(ctx: std.ffi.MutPtr<u8>, idx: i32) = "blua_settop";
+
+    priv fn error_len(ctx: std.ffi.MutPtr<u8>) -> u64 = "blua_error_len";
+    priv fn error_copy(ctx: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "blua_error_copy";
+    priv fn used(ctx: std.ffi.MutPtr<u8>) -> u64 = "blua_used";
+    priv fn peak(ctx: std.ffi.MutPtr<u8>) -> u64 = "blua_peak";
+    priv fn oom_count(ctx: std.ffi.MutPtr<u8>) -> u64 = "blua_oom_count";
+    priv fn set_cap(ctx: std.ffi.MutPtr<u8>, cap: u64, has_cap: i32) = "blua_set_cap";
+
+    priv fn set_deadline(ctx: std.ffi.MutPtr<u8>, ms: u64, count: i32) = "blua_set_deadline";
+    priv fn clear_deadline(ctx: std.ffi.MutPtr<u8>) = "blua_clear_deadline";
+    priv fn hook_calls(ctx: std.ffi.MutPtr<u8>) -> u64 = "blua_hook_calls";
+    priv fn interrupted(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_interrupted";
+    priv fn hook_mask(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_hook_mask";
+    priv fn hook_count(ctx: std.ffi.MutPtr<u8>) -> i32 = "blua_hook_count";
+    priv fn is_luajit() -> i32 = "blua_is_luajit";
+    priv fn luajit_version() -> i32 = "blua_luajit_version";
+    priv fn jit_set(ctx: std.ffi.MutPtr<u8>, on: i32) -> i32 = "blua_jit_set";
+
+    priv fn register_callback(
+        ctx: std.ffi.MutPtr<u8>,
+        name: [u8],
+        f: std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> i32>,
+    ) -> i32 = "blua_register_callback";
+
+    priv fn cb_number(L: std.ffi.Ptr<u8>, value: f64) = "blua_cb_number";
+    priv fn cb_bool(L: std.ffi.Ptr<u8>, value: i32) = "blua_cb_bool";
+    priv fn cb_nil(L: std.ffi.Ptr<u8>) = "blua_cb_nil";
+    priv fn cb_handle(L: std.ffi.Ptr<u8>, value: u64) = "blua_cb_handle";
+    priv fn cb_bytes(L: std.ffi.Ptr<u8>, src: [u8]) = "blua_cb_bytes";
+    priv fn cb_error(L: std.ffi.Ptr<u8>, msg: [u8]) = "blua_cb_error";
+
+    priv fn l_top(L: std.ffi.Ptr<u8>) -> i32 = "blua_l_top";
+    priv fn l_kind(L: std.ffi.Ptr<u8>, idx: i32) -> i32 = "blua_l_kind";
+    priv fn l_truthy(L: std.ffi.Ptr<u8>, idx: i32) -> i32 = "blua_l_truthy";
+    priv fn l_number(L: std.ffi.Ptr<u8>, idx: i32) -> f64 = "blua_l_number";
+    priv fn l_bytes_len(L: std.ffi.Ptr<u8>, idx: i32) -> u64 = "blua_l_bytes_len";
+    priv fn l_bytes_copy(L: std.ffi.Ptr<u8>, idx: i32, mut out: [u8]) -> u64 = "blua_l_bytes_copy";
+    priv fn l_is_handle(L: std.ffi.Ptr<u8>, idx: i32) -> i32 = "blua_l_is_handle";
+    priv fn l_handle(L: std.ffi.Ptr<u8>, idx: i32) -> u64 = "blua_l_handle";
+}
+
+priv fn check_code(code: i32) fails { Error } {
+    if code != OK {
+        if code == ERR_SYNTAX { fail Error.Syntax }
+        if code == ERR_RUNTIME { fail Error.Runtime }
+        if code == ERR_MEMORY { fail Error.Memory }
+        if code == ERR_DEADLINE { fail Error.Deadline }
+        if code == ERR_HANDLER { fail Error.Handler }
+        fail Error.Invalid
+    }
+}
+
+/// A linearly owned LuaJIT state. Close it with `Lua.close(move l)` (or `defer l.close()`).
+pub linear struct Lua {
+    priv ctx: std.ffi.MutPtr<u8>,
+}
+
+/// Create a state with a hard memory cap. Fails if the initial allocation cannot fit the cap.
+pub fn Lua.open(limit: MemoryLimit) -> Lua needs { LuaJitSys } fails { Error } {
+    let (cap, has_cap) = limit.parts()
+    match LuaJitSys.open(cap, has_cap) {
+        .Some(ctx) => Lua { ctx },
+        .None => fail Error.OpenFailed,
+    }
+}
+
+/// Close the state and release its allocator accounting. Linear: cannot be skipped or repeated.
+pub fn Lua.close(move l: Lua) needs { LuaJitSys } {
+    let Lua { ctx } = l
+    LuaJitSys.close(ctx)
+}
+
+/// Open the standard libraries (full trust; this reference binding does not sandbox them).
+pub fn Lua.openlibs(l: Lua) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.openlibs(l.ctx))?
+}
+
+/// Load a Lua chunk as bytes, leaving the compiled function on the top of the stack.
+pub fn Lua.load_bytes(l: Lua, source: [u8]) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.load(l.ctx, source))?
+}
+
+/// Load a Lua chunk from Blood text.
+pub fn Lua.load(l: Lua, source: str) needs { LuaJitSys } fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    l.load_bytes(bytes)?
+}
+
+/// Load and run a chunk with zero arguments and zero results.
+pub fn Lua.eval(l: Lua, source: str) needs { LuaJitSys } fails { Error } {
+    l.load(source)?
+    l.pcall(0i32, 0i32)?
+}
+
+/// Run a protected call over the values already arranged on the stack.
+pub fn Lua.pcall(l: Lua, nargs: i32, nresults: i32) -> () needs { LuaJitSys } fails { Error }
+    requires nargs >= 0i32 && nresults >= -1i32 {
+    check_code(LuaJitSys.pcall(l.ctx, nargs, nresults))?
+}
+
+pub fn Lua.push_nil(l: Lua) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.push_nil(l.ctx))?
+}
+
+pub fn Lua.push_bool(l: Lua, value: bool) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.push_bool(l.ctx, if value { 1i32 } else { 0i32 }))?
+}
+
+pub fn Lua.push_number(l: Lua, value: f64) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.push_number(l.ctx, value))?
+}
+
+pub fn Lua.push_bytes(l: Lua, bytes: [u8]) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.push_bytes(l.ctx, bytes))?
+}
+
+pub fn Lua.push_str(l: Lua, text: str) needs { LuaJitSys } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    l.push_bytes(bytes)?
+}
+
+/// Push an opaque host handle as a full-userdata token with value equality.
+pub fn Lua.push_handle(l: Lua, handle: u64) needs { LuaJitSys } fails { Error } {
+    check_code(LuaJitSys.push_handle(l.ctx, handle))?
+}
+
+pub fn Lua.top(l: Lua) -> i32 needs { LuaJitSys } {
+    LuaJitSys.gettop(l.ctx)
+}
+
+pub fn Lua.settop(l: Lua, idx: i32) needs { LuaJitSys } {
+    LuaJitSys.settop(l.ctx, idx)
+}
+
+/// Pop `count` values (never grows the stack).
+pub fn Lua.pop(l: Lua, count: i32) needs { LuaJitSys } requires count >= 0i32 {
+    LuaJitSys.settop(l.ctx, LuaJitSys.gettop(l.ctx) - count)
+}
+
+pub fn Lua.kind_at(l: Lua, idx: i32) -> ValueKind needs { LuaJitSys } {
+    kind_from_code(LuaJitSys.kind_at(l.ctx, idx))
+}
+
+/// True if `idx` is a handle created by this binding (full userdata with our metatable).
+pub fn Lua.is_handle(l: Lua, idx: i32) -> bool needs { LuaJitSys } {
+    LuaJitSys.is_handle_at(l.ctx, idx) != 0i32
+}
+
+pub fn Lua.to_bool(l: Lua, idx: i32) -> Option<bool> needs { LuaJitSys } {
+    match l.kind_at(idx) {
+        .Bool => Option.Some(LuaJitSys.truthy_at(l.ctx, idx) != 0i32),
+        _ => Option.None,
+    }
+}
+
+/// Lua truthiness for any value (`nil`/`false` only are false).
+pub fn Lua.truthy(l: Lua, idx: i32) -> bool needs { LuaJitSys } {
+    LuaJitSys.truthy_at(l.ctx, idx) != 0i32
+}
+
+pub fn Lua.to_number(l: Lua, idx: i32) -> Option<f64> needs { LuaJitSys } {
+    match l.kind_at(idx) {
+        .Number => Option.Some(LuaJitSys.number_at(l.ctx, idx)),
+        _ => Option.None,
+    }
+}
+
+/// Exact byte string copy (embedded NUL and non-UTF-8 bytes preserved).
+pub fn Lua.to_bytes(l: Lua, idx: i32) -> Option<std.bytes.Bytes> needs { LuaJitSys } {
+    let len = LuaJitSys.bytes_len_at(l.ctx, idx)
+    if len == std.u64.MAX {
+        return Option.None
+    }
+    let out = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        let copied = LuaJitSys.bytes_copy_at(l.ctx, idx, mut out.slice_mut(0u64, len))
+        if copied != len {
+            return Option.None
+        }
+    }
+    Option.Some(out)
+}
+
+pub fn Lua.to_handle(l: Lua, idx: i32) -> Option<u64> needs { LuaJitSys } {
+    if l.is_handle(idx) {
+        Option.Some(LuaJitSys.handle_at(l.ctx, idx))
+    } else {
+        Option.None
+    }
+}
+
+/// Borrow a snapshot of the value at `idx`. Table/function/thread variants are tags only.
+pub fn Lua.value_at(l: Lua, idx: i32) -> Value needs { LuaJitSys } {
+    match l.kind_at(idx) {
+        .None => Value.None,
+        .Nil => Value.Nil,
+        .Bool => Value.Bool { value: LuaJitSys.truthy_at(l.ctx, idx) != 0i32 },
+        .Number => Value.Number { value: LuaJitSys.number_at(l.ctx, idx) },
+        .Bytes => match l.to_bytes(idx) {
+            .Some(bytes) => Value.Bytes { bytes },
+            .None => Value.None,
+        },
+        .Table => Value.Table,
+        .Function => Value.Function,
+        .UserData => if l.is_handle(idx) {
+            Value.Handle { value: LuaJitSys.handle_at(l.ctx, idx) }
+        } else {
+            Value.UserData
+        },
+        .Thread => Value.Thread,
+        .LightUserData => Value.LightUserData,
+        .Other => Value.Other,
+    }
+}
+
+/// Bytes from the last failed shim call, exact length and content.
+pub fn Lua.last_error_bytes(l: Lua) -> std.bytes.Bytes needs { LuaJitSys } {
+    let len = LuaJitSys.error_len(l.ctx)
+    let out = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        let _ = LuaJitSys.error_copy(l.ctx, mut out.slice_mut(0u64, len))
+    }
+    out
+}
+
+/// Lossy UTF-8 text of the last failed call (use `last_error_bytes` for exact bytes).
+pub fn Lua.last_error(l: Lua) -> str needs { LuaJitSys } {
+    let bytes = l.last_error_bytes()
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Arm a count hook deadline for subsequent protected calls.
+pub fn Lua.set_deadline(l: Lua, millis: u64, count: i32) needs { LuaJitSys } {
+    LuaJitSys.set_deadline(l.ctx, millis, count)
+}
+
+pub fn Lua.clear_deadline(l: Lua) needs { LuaJitSys } {
+    LuaJitSys.clear_deadline(l.ctx)
+}
+
+pub fn Lua.jit_set(l: Lua, on: bool) -> bool needs { LuaJitSys } {
+    LuaJitSys.jit_set(l.ctx, if on { 1i32 } else { 0i32 }) != 0i32
+}
+
+pub fn Lua.set_cap(l: Lua, limit: MemoryLimit) needs { LuaJitSys } {
+    let (cap, has_cap) = limit.parts()
+    LuaJitSys.set_cap(l.ctx, cap, has_cap)
+}
+
+pub fn Lua.stats(l: Lua) -> Stats needs { LuaJitSys } {
+    Stats {
+        used: LuaJitSys.used(l.ctx),
+        peak: LuaJitSys.peak(l.ctx),
+        oom_count: LuaJitSys.oom_count(l.ctx),
+        hook_calls: LuaJitSys.hook_calls(l.ctx),
+        interrupted: LuaJitSys.interrupted(l.ctx) != 0i32,
+        hook_mask: LuaJitSys.hook_mask(l.ctx),
+        hook_count: LuaJitSys.hook_count(l.ctx),
+    }
+}
+
+pub fn Lua.is_luajit() -> bool needs { LuaJitSys } {
+    LuaJitSys.is_luajit() != 0i32
+}
+
+pub fn Lua.luajit_version() -> i32 needs { LuaJitSys } {
+    LuaJitSys.luajit_version()
+}
+
+/// Register a Blood `@c_fn` as a global Lua function. The callback returns `1` with one staged
+/// `Callback` result, `0` for no results, or negative with `Callback.error` staged. Staging
+/// happens without calling Lua, so the trampoline raises after the Blood frame has returned.
+pub fn Lua.register_callback(
+    l: Lua,
+    name: str,
+    f: std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> i32>,
+) needs { LuaJitSys } fails { Error } {
+    let bytes = std.bytes.of_str(name)
+    check_code(LuaJitSys.register_callback(l.ctx, bytes, f))?
+}
+
+/// Callback-side view of the raw `lua_State*` passed to an `@c_fn`.
+@derive(Copy)
+pub struct Callback {
+    priv L: std.ffi.Ptr<u8>,
+}
+
+pub fn Callback.new(L: std.ffi.Ptr<u8>) -> Callback {
+    Callback { L }
+}
+
+pub fn Callback.arg_count(cb: Callback) -> i32 needs { LuaJitSys } {
+    LuaJitSys.l_top(cb.L)
+}
+
+pub fn Callback.arg_kind(cb: Callback, idx: i32) -> ValueKind needs { LuaJitSys } {
+    kind_from_code(LuaJitSys.l_kind(cb.L, idx))
+}
+
+pub fn Callback.arg_bool(cb: Callback, idx: i32) -> Option<bool> needs { LuaJitSys } {
+    match cb.arg_kind(idx) {
+        .Bool => Option.Some(LuaJitSys.l_truthy(cb.L, idx) != 0i32),
+        _ => Option.None,
+    }
+}
+
+pub fn Callback.arg_number(cb: Callback, idx: i32) -> Option<f64> needs { LuaJitSys } {
+    match cb.arg_kind(idx) {
+        .Number => Option.Some(LuaJitSys.l_number(cb.L, idx)),
+        _ => Option.None,
+    }
+}
+
+pub fn Callback.arg_bytes(cb: Callback, idx: i32) -> Option<std.bytes.Bytes> needs { LuaJitSys } {
+    let len = LuaJitSys.l_bytes_len(cb.L, idx)
+    if len == std.u64.MAX {
+        return Option.None
+    }
+    let out = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        let copied = LuaJitSys.l_bytes_copy(cb.L, idx, mut out.slice_mut(0u64, len))
+        if copied != len {
+            return Option.None
+        }
+    }
+    Option.Some(out)
+}
+
+pub fn Callback.arg_handle(cb: Callback, idx: i32) -> Option<u64> needs { LuaJitSys } {
+    if LuaJitSys.l_is_handle(cb.L, idx) != 0i32 {
+        Option.Some(LuaJitSys.l_handle(cb.L, idx))
+    } else {
+        Option.None
+    }
+}
+
+/// Stage one numeric result for `return 1`.
+pub fn Callback.number(cb: Callback, value: f64) needs { LuaJitSys } {
+    LuaJitSys.cb_number(cb.L, value)
+}
+
+pub fn Callback.bool(cb: Callback, value: bool) needs { LuaJitSys } {
+    LuaJitSys.cb_bool(cb.L, if value { 1i32 } else { 0i32 })
+}
+
+pub fn Callback.nil(cb: Callback) needs { LuaJitSys } {
+    LuaJitSys.cb_nil(cb.L)
+}
+
+pub fn Callback.handle(cb: Callback, value: u64) needs { LuaJitSys } {
+    LuaJitSys.cb_handle(cb.L, value)
+}
+
+/// Stage one exact byte result (copied in C before the Blood callback returns).
+pub fn Callback.bytes(cb: Callback, bytes: [u8]) needs { LuaJitSys } {
+    LuaJitSys.cb_bytes(cb.L, bytes)
+}
+
+/// Stage an error message and return `-1` from the callback.
+pub fn Callback.error(cb: Callback, message: [u8]) needs { LuaJitSys } {
+    LuaJitSys.cb_error(cb.L, message)
+}
