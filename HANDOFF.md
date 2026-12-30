@@ -1,18 +1,21 @@
 # Blua handoff — Lua bindings for Blood
 
-Status at handoff: this repo has only the Nix/flake scaffold. The binding
-knowledge below comes from the approved Lua spike in the Tyxt repo:
+Status: historical handoff from the initial binding spike. The binding is now
+implemented in this repo (`blua.blood`, `c/blua_luajit.c`, `package.blood`) and
+the flake pins Blood 0.0.28; see `README.md` for current build/test commands.
+The binding knowledge below comes from the approved Lua spike in the Tyxt
+repo:
 
-- Repo: `/home/tommy/Projects/tyxt`
-- Reference implementation: `/home/tommy/Projects/tyxt/spikes/tyxt-lua/`
+- Repo: `~/Projects/tyxt`
+- Reference implementation: `~/Projects/tyxt/spikes/tyxt-lua/`
   (committed in `tyxt` at `de2ef37`, docs/decisions in `691a406` and later)
 - Spike README with test/benchmark evidence:
-  `/home/tommy/Projects/tyxt/spikes/tyxt-lua/README.md`
+  `~/Projects/tyxt/spikes/tyxt-lua/README.md`
 - Tyxt runtime decision and gates:
   `/home/tommy/Projects/tyxt/DESIGN.org` §11 (including “Spike outcome”),
   `/home/tommy/Projects/tyxt/PROTOCOL.org` §9
-- Flake here is the same fixed Blood 0.0.20 setup as Tyxt (Linux patching
-  reseals `std-store` from matching Blood source).
+- Flake here was originally the same fixed Blood 0.0.20 setup as Tyxt; it now
+  pins Blood 0.0.28 (Linux patching reseals `std-store` from matching Blood source).
 
 The reference spike is a prototype, not production binding architecture. It
 proved the FFI path and exposed the decisive pitfalls. Use it as a starting
@@ -21,8 +24,8 @@ library.
 
 ## Verified environment
 
-- Blood `0.0.20` (`blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1)`), Nix
-  dev shell. `nix develop` provides `blood`, git, curl, cacert, clang/lld on
+- Spike-time Blood: `0.0.20` (`blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1)`);
+  current pin is in `flake.nix` (0.0.28). Nix dev shell. `nix develop` provides `blood`, git, curl, cacert, clang/lld on
   Linux.
 - Tested host platform: **Linux x86_64**, clang 21.1.8, glibc.
 - Not verified on macOS arm64 (including signed/hardened JIT), Linux arm64, or
