@@ -370,8 +370,7 @@ pub fn Lua.last_error_bytes(l: Lua) -> std.bytes.Bytes needs { LuaJitSys } {
 
 /// Lossy UTF-8 text of the last failed call (use `last_error_bytes` for exact bytes).
 pub fn Lua.last_error(l: Lua) -> str needs { LuaJitSys } {
-    let bytes = l.last_error_bytes()
-    std.text.from_utf8_lossy(bytes.view_of())
+    l.last_error_bytes().into_vec().into_str_lossy()
 }
 
 /// Arm a count hook deadline for subsequent protected calls.
